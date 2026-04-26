@@ -1,0 +1,211 @@
+//======================================================
+// RPM 轉速量測 + PWM 手動驅動測試程式
+// 平台：ESP32 + 增量式 Encoder + DC Motor
+//
+// 功能：
+// 1. 串列輸入 PWM（正轉 / 反轉）
+// 2. 每 intervalMs 計算 Encoder 速度
+// 3. 提供「原始 RPM」與「低通濾波後的 RPM」
+//======================================================
+
+#include <ESP32Encoder.h>
+
+//============================
+// 馬達控制腳位
+// INA / INB：方向控制
+// PWM      ：速度控制
+//============================
+#define INA 27   
+#define INB 26
+#define PWM 14  
+
+//============================
+// Encoder 腳位
+// EA / EB：A/B 相正交訊號
+//============================
+#define EA 36  
+#define EB 39
+
+//============================
+// Encoder 與機構參數
+// CPR：Encoder 每轉脈波數（已含 x4）
+// G  ：減速比（馬達轉速 / 輸出軸轉速）
+//============================
+const int   CPR = 28;     
+const float G   = 27.0;   
+
+//============================
+// PWM 設定
+// PWM_FREQ：10kHz，兼顧開關損耗與可聽噪音
+// PWM_RES ：12 bit（0~4095）
+//============================
+#define PWM_FREQ 10000
+#define PWM_RES  12
+
+//============================
+// Encoder 物件
+//============================
+ESP32Encoder encoder1;
+
+// 上一次 Encoder 計數值
+int32_t lastCount = 0;
+
+//============================
+// 速度取樣時間
+// 10ms → 100Hz（常見速度環取樣）
+//============================
+const int intervalMs = 10;
+
+//============================
+// 速度濾波相關
+// filteredRPM_PI：
+//   未來提供給「速度 PI 控制器」使用的轉速
+//
+// ALPHA_RPM：
+//   一階 IIR 低通濾波器係數
+//   越大 → 越快、越不穩
+//   越小 → 越穩、延遲越大
+//============================
+float filteredRPM_PI = 0;
+const float ALPHA_RPM = 0.25;
+
+//======================================================
+// 原子操作讀取 Encoder 計數
+// Encoder 計數在 ISR 中隨時會變
+// 若不關中斷，可能讀到「一半更新」的值
+//======================================================
+int32_t readEncoderCount() 
+{
+    portDISABLE_INTERRUPTS();     // 關閉中斷
+    int32_t count = encoder1.getCount();
+    portENABLE_INTERRUPTS();      // 恢復中斷
+    return count;
+}
+//============================
+// 初始化
+//============================
+void setup() 
+{
+  Serial.begin(115200);
+
+  Serial.println("馬達驅動程式啟動...");
+  Serial.println("輸入格式：正數正轉，負數反轉，範圍 0~4095");
+  Serial.println("取樣間隔: " + String(intervalMs) + " ms");
+
+  //============================
+  // 馬達 IO 設定
+  //============================
+  pinMode(INA, OUTPUT);
+  pinMode(INB, OUTPUT);
+
+  // LEDC PWM 設定
+  ledcAttach(PWM, PWM_FREQ, PWM_RES);
+  ledcWrite(PWM, 0);  // 上電先停轉
+
+  //============================
+  // Encoder 設定
+  //
+  // 不使用 ESP32 內建弱上拉
+  //（外部已加 1k 上拉，抗干擾較好）
+  //============================
+  ESP32Encoder::useInternalWeakPullResistors = puType::none;
+
+  // Full Quad = A/B 相 x4 解碼
+  encoder1.attachFullQuad(EA, EB);
+  //把 Encoder 的「累積位置計數器」清成 0
+  encoder1.clearCount();
+}
+
+void loop() 
+{
+  //==================================================
+  // PWM 手動控制（串列輸入）
+  //
+  // 正數 → 正轉
+  // 負數 → 反轉
+  // 0    → 停止
+  //==================================================
+  if (Serial.available()) 
+  {
+    String input = Serial.readStringUntil('\n');
+    input.trim();
+
+    if (input.length() > 0) 
+    {
+      int speed = input.toInt();
+      int pwmVal = abs(speed);
+
+      // PWM 上限保護
+      if (pwmVal > 4095) pwmVal = 4095;
+
+      if (speed > 0) 
+      {
+        digitalWrite(INA, HIGH);
+        digitalWrite(INB, LOW);
+        ledcWrite(PWM, pwmVal);
+      } 
+      else if (speed < 0) 
+      {
+        digitalWrite(INA, LOW);
+        digitalWrite(INB, HIGH);
+        ledcWrite(PWM, pwmVal);
+      } 
+      else 
+      {
+        // 停轉（雙低）
+        digitalWrite(INA, LOW);
+        digitalWrite(INB, LOW);
+        ledcWrite(PWM, 0);
+      }
+
+      Serial.println("PWM 已更新: " + String(pwmVal));
+    }
+  }
+
+  //==================================================
+  // 速度計算區（固定取樣）
+  //==================================================
+  static unsigned long lastTime = 0;
+  unsigned long now = millis();
+
+  if (now - lastTime >= intervalMs) 
+  {
+    lastTime = now;
+
+    // 讀取 Encoder
+    int32_t count  = readEncoderCount();
+    int32_t deltaC = count - lastCount;
+    lastCount      = count;
+
+    //============================
+    //獲取轉速公式
+    //============================
+    float rawRPM =
+      (deltaC / float(CPR)) *
+      (60.0 / (intervalMs / 1000.0)) /
+      G;
+
+    //============================
+    // 一階 IIR 低通濾波
+    // 給未來 PI 速度控制用
+    //============================
+    filteredRPM_PI =
+      ALPHA_RPM * rawRPM +
+      (1.0f - ALPHA_RPM) * filteredRPM_PI;
+
+    //============================
+    // 狀態輸出（馬達轉動時）
+    //============================
+    if (ledcRead(PWM) > 0) 
+    {
+      char direction = (digitalRead(INA) == HIGH) ? '+' : '-';
+
+      Serial.print("方向:");        Serial.print(direction);
+      Serial.print(" PWM:");       Serial.print(ledcRead(PWM));
+      Serial.print(" deltaC:");    Serial.print(deltaC);
+      Serial.print(" 原始RPM:");   Serial.print(rawRPM, 1);
+      Serial.print(" PI用低通RPM:"); Serial.print(filteredRPM_PI, 1);
+      Serial.print(" alpha:");     Serial.println(ALPHA_RPM, 3);
+    }
+  }
+}
