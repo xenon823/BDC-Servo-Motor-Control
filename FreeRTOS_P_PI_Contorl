@@ -1,0 +1,201 @@
+//位置控制器(P-PI)
+#include <ESP32Encoder.h>
+
+// 馬達控制腳位
+#define INA 27
+#define INB 26
+#define Motor_PWM 22
+#define EA 39
+#define EB 36
+
+#define PWM_FREQ 10000
+#define PWM_RES 12
+
+ESP32Encoder encoder1;
+int32_t lastCount = 0;
+
+const int PPR = 28;
+const float G = 319.09;
+
+// --- 內環速度控制 ---
+const float K = 0.0032;
+const float tau = 0.035;
+const float lambda_gain = 1.0;
+
+
+const float lambda = lambda_gain * tau;
+const float KP = tau / (K * lambda);
+const float KI = KP / tau;
+
+// --- 外環位置控制 ---
+float KP_pos = 2.0; //剩1度_2RPM速度
+float maxTargetRPM = 12;
+
+// --- 狀態變數 ---
+float targetAngle = 0;
+float targetRPM = 0;
+
+float filteredRPM = 0;
+float integral = 0;
+float pwmPrev = 0;
+
+//-----------------------------------
+// Atomic read count(編碼器原子操作)
+//-----------------------------------
+int32_t readCount()
+{
+    portDISABLE_INTERRUPTS();
+    int32_t c = encoder1.getCount();
+    portENABLE_INTERRUPTS();
+    return c;
+}
+
+//-----------------------------------
+float lowPass(float old, float input, float alpha) //低通濾波器
+{
+    return old * (1 - alpha) + input * alpha;
+}
+
+//-----------------------------------
+// 速度環Task（5ms_200Hz）
+//-----------------------------------
+void speedTask(void *param)
+{
+    const TickType_t xDelay = pdMS_TO_TICKS(5);  // 5ms
+
+    static unsigned long lastDebug = 0;  // ★ Debug 計時器(顯示角度 速度)
+
+    while (1)
+    {
+        float dt = 0.005;
+
+        // --- 速度估算 ---
+        int32_t count = readCount();
+        int32_t deltaC = count - lastCount;
+        lastCount = count;
+
+        float motorRPM = (deltaC / float(PPR)) * (60.0 / dt) / G; //馬達轉速(RPM)計算公式
+
+        filteredRPM = lowPass(filteredRPM, motorRPM, 0.25); //加入IIR_LPF,濾波器參數0.25
+
+        // --- 速度 PI 控制 ---
+        float error = targetRPM - filteredRPM;
+        integral += error * dt;
+
+        float pwm = KP * error + KI * integral;
+
+        // anti-windup
+        if (pwm > 4095) { pwm = 4095; integral -= error * dt; }
+        if (pwm < -4095) { pwm = -4095; integral -= error * dt; }
+
+        //PWM_ramp限制
+        float maxDelta = 2000;
+        if (pwm - pwmPrev > maxDelta) pwm = pwmPrev + maxDelta;
+        if (pwm - pwmPrev < -maxDelta) pwm = pwmPrev - maxDelta;
+        pwmPrev = pwm;
+
+        // H-bridge
+        if (pwm >= 0)
+        {
+            digitalWrite(INA, HIGH);
+            digitalWrite(INB, LOW);
+        }
+        else
+        {
+            digitalWrite(INA, LOW);
+            digitalWrite(INB, HIGH);
+            pwm = -pwm;
+        }
+
+        if (pwm > 4095) pwm = 4095;
+        ledcWrite(Motor_PWM, int(pwm));
+
+        // ---- Debug print：每 50ms 印一次 ---- 
+        unsigned long now = millis();
+        if (now - lastDebug >= 50)  
+        {
+            lastDebug = now;
+
+            Serial.print("角度:"); 
+            Serial.print((readCount() / float(PPR)) * (360.0 / G), 2); //讀取當前角度
+            Serial.print("  T_RPM:");
+            Serial.print(targetRPM);  //目標轉速
+            Serial.print("  RPM:");   
+            Serial.print(filteredRPM); //當前轉速
+            Serial.print("  PWM:");
+            Serial.println(pwm);
+        }
+
+        vTaskDelay(xDelay);
+    }
+}
+
+//-----------------------------------
+// 位置環 Task（20ms_50Hz）
+//-----------------------------------
+void posTask(void *param)
+{
+    const TickType_t xDelay = pdMS_TO_TICKS(20);  // 20ms
+    while (1)
+    {
+        float angle = (readCount() / float(PPR)) * (360.0 / G); //讀取當前角度
+        float posError = targetAngle - angle;
+
+        if (abs(posError) < 0.09) posError = 0;  //小於0.1度,誤差0
+
+        targetRPM = KP_pos * posError; //輸出目標轉速
+
+        if (targetRPM > maxTargetRPM) targetRPM = maxTargetRPM;  //限制轉速
+        if (targetRPM < -maxTargetRPM) targetRPM = -maxTargetRPM;
+
+        vTaskDelay(xDelay);
+    }
+}
+
+//-----------------------------------
+// 檢查串列輸入並處理角度命令
+void checkSerial()  //輸入角度
+{
+    if (Serial.available()) // 檢查串列埠是否有資料可讀取
+    {
+        String s = Serial.readStringUntil('\n'); // 讀取直到換行符 '\n' 的字串
+        s.trim(); // 移除字串前後空白字符（包含空格、換行、回車等）
+        if (s.length() == 0) return;   // 如果字串為空（例如只按Enter），直接返回，不處理
+
+        targetAngle = s.toFloat(); // 將輸入字串轉換為浮點數，設為新的目標角度
+
+        integral = 0;     // 清空PI控制器的積分項，避免歷史誤差積累影響新命令
+        filteredRPM = 0;  // 重置濾波後的速度值，從0重新開始濾波
+        pwmPrev = 0;  // 重置上一個PWM值，移除PWM斜坡限制的歷史值
+        lastCount = readCount();  // 更新編碼器計數基準點，以新位置為參考起點
+
+        Serial.println("新角度: " + String(targetAngle));  //顯示新目標角度
+    }
+}
+
+//-----------------------------------
+void setup()
+{
+    Serial.begin(115200);
+
+    pinMode(INA, OUTPUT);
+    pinMode(INB, OUTPUT);
+
+    ledcAttach(Motor_PWM, PWM_FREQ, PWM_RES);
+    ESP32Encoder::useInternalWeakPullResistors = puType::none;
+    encoder1.attachFullQuad(EA, EB);
+    encoder1.clearCount();
+    lastCount = 0;
+
+    //建立FreeRTOS Task
+    xTaskCreatePinnedToCore(speedTask, "Speed Loop", 4096, NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(posTask, "Pos Loop", 4096, NULL, 1, NULL, 1);
+
+    Serial.println("FreeRTOS 伺服控制啟動");
+}
+
+//-----------------------------------
+void loop()
+{
+    checkSerial();  // only handle input
+}
