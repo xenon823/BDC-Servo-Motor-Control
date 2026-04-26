@@ -1,0 +1,199 @@
+//馬達速度控制(RPM)_12V
+//適用馬達IG32R0027
+//序列視窗輸入+或-數值
+
+#include <ESP32Encoder.h> //ESP32 Encoder解碼函式庫
+
+//============================
+// H橋控制腳位
+//============================
+#define INA 27  //方向腳
+#define INB 26
+
+#define ENA 14  //PWM腳
+
+//============================
+// PWM 設定
+//============================
+#define PWM_FREQ 10000 //PWM頻率(10kHz)
+#define PWM_RES  12   //PWM分辨率(0~4095)
+
+//============================
+// Encoder
+//============================
+ESP32Encoder encoder1;        //宣告物件
+int32_t lastCount = 0;        //上一次採樣時的計數值變數
+const int CPR = 28;           //編碼器一圈CPR(PPR*4)
+const int G = 27;             //齒輪箱減速比
+const int intervalMs = 10;    // 速度環100Hz(10ms)
+
+//============================
+// 速度PI控制器參數(IMC調參法）
+//============================
+const float tau = 0.015;         //系統時間常數
+const float gain = 0.0337;       //系統靜態增益
+const float lambda_gain = 1.0;   //回應速度調整係數(越小響應越快但容易震盪)
+
+const float lambda = lambda_gain * tau;
+const float KP = tau / (gain * lambda);  //kp(比例增益)
+const float KI = KP / tau;               //ki(積分增益)
+
+//============================
+// 控制狀態變數
+//============================
+float targetRPM = 0;     // 目標轉速（RPM）
+float filteredRPM = 0;   // 濾波後的實際轉速（RPM）
+float integral = 0;      // 積分項累積值（I 項狀態）
+float pwmPrev = 0;       // 上一次輸出的 PWM 值
+const float MAX_INPUT_RPM = 130.0; //最大輸入RPM限制
+
+//============================
+// Encoder（原子操作函式）
+//============================
+int32_t readEncoderCount()
+{
+    portDISABLE_INTERRUPTS();
+    int32_t c = encoder1.getCount();
+    portENABLE_INTERRUPTS();
+    return c;
+}
+
+//============================
+//  Reset 所有 PI、濾波、編碼器狀態
+//============================
+void updateTargetRPM(float newRPM)
+{
+    // ===== 輸入限制 =====
+    if (newRPM >  MAX_INPUT_RPM) newRPM =  MAX_INPUT_RPM;
+    if (newRPM < -MAX_INPUT_RPM) newRPM = -MAX_INPUT_RPM;
+
+    targetRPM = newRPM;
+
+    // ===== 重置控制狀態 =====
+    integral = 0;
+    filteredRPM = 0;
+    pwmPrev = 0;
+    lastCount = readEncoderCount(); 
+
+    Serial.print("▶ 新目標 RPM（限制後）：");
+    Serial.println(targetRPM);
+}
+
+//============================
+// 處理 Serial 串口輸入
+//============================
+void checkSerial()
+{
+    if (Serial.available())
+    {
+        String s = Serial.readStringUntil('\n');
+        s.trim();
+        if (s.length() == 0) return;
+
+        float newRPM = s.toFloat();
+        updateTargetRPM(newRPM);
+    }
+}
+
+//============================
+// 初始設定
+//============================
+void setup()
+{
+    Serial.begin(115200);
+    Serial.println("PI 控速啟動。請輸入RPM");
+
+    pinMode(INA, OUTPUT);
+    pinMode(INB, OUTPUT);
+
+    ledcAttach(ENA, PWM_FREQ, PWM_RES); 
+    ledcWrite(ENA, 0);
+
+    ESP32Encoder::useInternalWeakPullResistors = puType::none; //採用外部上拉電阻，若要用MCU內部上拉要改UP
+    encoder1.attachFullQuad(36, 39); //霍爾正交編碼器A:36_B:39引腳
+    encoder1.clearCount(); //里程重置
+    lastCount = 0;
+}
+
+//============================
+// 主迴圈
+//============================
+void loop()
+{
+    checkSerial(); //讀取串列命令(目標轉速)
+
+    static unsigned long lastTime = 0;         //速度環固定在10ms週期運算
+    unsigned long now = millis();
+    if (now - lastTime < intervalMs) return;
+    lastTime = now;
+
+    float dt = intervalMs / 1000.0; 
+
+    //--------------------------------
+    // 1) 計算速度
+    //--------------------------------
+    int32_t count = readEncoderCount();    //讀 Encoder 累積計數
+    int32_t deltaC = count - lastCount;   //deltaC：在「一個取樣週期 dt」內增加的計數量
+    lastCount = count;
+
+    float motorRPM = (deltaC / float(CPR)) * (60.0 / dt) / G; //計算轉速
+
+    //--------------------------------
+    // 2) 一階低通濾波
+    //--------------------------------
+    float alpha = 0.25; //濾波器參數
+    filteredRPM = alpha * motorRPM + (1 - alpha) * filteredRPM;  //濾波後的轉速
+
+    //--------------------------------
+    // 3) 速度PI控制器
+    //--------------------------------
+    float error = targetRPM - filteredRPM;  //誤差
+    integral += error * dt;   //積累誤差
+
+    float pwm = KP * error + KI * integral; //PI控制器
+
+    //抗積分飽和
+    if (pwm > 4095)
+    {
+        pwm = 4095;
+        integral -= error * dt;
+    }
+    if (pwm < -4095)
+    {
+        pwm = -4095;
+        integral -= error * dt;
+    }
+
+    //--------------------------------
+    // 4) PWM ramp 限制PWM單次最大跳變(防止PWM暴增)
+    //--------------------------------
+    const float pwmMaxDelta = 2000; //限制單次迴圈10ms最大PWM跳變一次控制最多加2000PWM
+    if (pwm - pwmPrev > pwmMaxDelta) pwm = pwmPrev + pwmMaxDelta;
+    if (pwm - pwmPrev < -pwmMaxDelta) pwm = pwmPrev - pwmMaxDelta;
+    pwmPrev = pwm;
+
+    //--------------------------------
+    // 5) 控制方向 + 寫入 PWM
+    //--------------------------------
+    if (pwm >= 0)
+    {
+        digitalWrite(INA, HIGH);
+        digitalWrite(INB, LOW);
+    } 
+    else 
+    {
+        digitalWrite(INA, LOW);
+        digitalWrite(INB, HIGH);
+        pwm = -pwm;
+    }
+
+    if (pwm > 4095) pwm = 4095;  //最後保護：確保 PWM 不超過範圍（0~4095）
+    ledcWrite(ENA, int(pwm));    //馬達寫入PWM
+
+    //--------------------------------
+    // 6) 輸出資訊
+    //--------------------------------
+    Serial.print("T:"); Serial.print(targetRPM);        //原始RPM
+    Serial.print(" RPM:"); Serial.print(filteredRPM);   //濾波後RPM
+    Serial.print(" PWM:"); Serial.println(pwm);         //當前PWM值
+}
