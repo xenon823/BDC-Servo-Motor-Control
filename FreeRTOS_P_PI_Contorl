@@ -4,9 +4,9 @@
 // 馬達控制腳位
 #define INA 27
 #define INB 26
-#define Motor_PWM 22
-#define EA 39
-#define EB 36
+#define Motor_PWM 14
+#define EA 36
+#define EB 39
 
 #define PWM_FREQ 10000
 #define PWM_RES 12
@@ -15,11 +15,11 @@ ESP32Encoder encoder1;
 int32_t lastCount = 0;
 
 const int PPR = 28;
-const float G = 319.09;
+const float G = 27.0;
 
 // --- 內環速度控制 ---
-const float K = 0.0032;
-const float tau = 0.035;
+const float K = 0.032;
+const float tau = 0.02;
 const float lambda_gain = 1.0;
 
 
@@ -29,7 +29,7 @@ const float KI = KP / tau;
 
 // --- 外環位置控制 ---
 float KP_pos = 2.0; //剩1度_2RPM速度
-float maxTargetRPM = 12;
+float maxTargetRPM = 120;
 
 // --- 狀態變數 ---
 float targetAngle = 0;
